@@ -6,23 +6,85 @@ import time
 import threading
 import subprocess
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 import uvicorn
 from kaggle_secrets import UserSecretsClient
 
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-PORT = 8000
+PORT = int(os.getenv("API_PORT", "8000"))
+STARTUP_TIMEOUT = 2700
+TUNNEL_TIMEOUT = 120
+
+CLOUDFLARED = Path("/usr/local/bin/cloudflared")
+
+
+# ============================================================
+# 1. PROJECT PATH AND PYTHON IMPORTS
+# ============================================================
+
+PROJECT_DIR = PROJECT_DIR.resolve()
+
+# Ensure Python can import app, config, and other project packages.
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
 os.chdir(PROJECT_DIR)
 
-# 1. Load API key securely
-print("Loading Kaggle secret...")
+print("=" * 60)
+print("AI DEVELOPMENT ENGINE")
+print("=" * 60)
+print("Project directory:", PROJECT_DIR)
+print("Python executable:", sys.executable)
 
-api_key = UserSecretsClient().get_secret("AI_DEV_ENGINE_API_KEY")
+
+# Verify required project files.
+required_files = [
+    PROJECT_DIR / "app" / "__init__.py",
+    PROJECT_DIR / "app" / "main.py",
+    PROJECT_DIR / "app" / "inference.py",
+    PROJECT_DIR / "app" / "schemas.py",
+    PROJECT_DIR / "config" / "settings.py",
+]
+
+missing_files = [
+    str(path)
+    for path in required_files
+    if not path.exists()
+]
+
+if missing_files:
+    raise FileNotFoundError(
+        "Required project files are missing:\n"
+        + "\n".join(missing_files)
+    )
+
+# Fail early if application imports are broken.
+import app.main
+
+print("Project imports verified.")
+
+
+# ============================================================
+# 2. LOAD KAGGLE SECRET SECURELY
+# ============================================================
+
+print("\nLoading Kaggle secret...")
+
+api_key = UserSecretsClient().get_secret(
+    "AI_DEV_ENGINE_API_KEY"
+)
 
 if not api_key or len(api_key) < 32:
-    raise RuntimeError("Invalid or missing API key.")
+    raise RuntimeError(
+        "Invalid or missing AI_DEV_ENGINE_API_KEY secret."
+    )
 
 os.environ["API_KEY"] = api_key
 os.environ["API_HOST"] = "0.0.0.0"
@@ -30,76 +92,119 @@ os.environ["API_PORT"] = str(PORT)
 
 print("API key loaded securely.")
 
-# 2. Install Cloudflare Tunnel if necessary
-cloudflared = Path("/usr/local/bin/cloudflared")
 
-if not cloudflared.exists():
-    print("Downloading Cloudflare Tunnel...")
+# ============================================================
+# 3. INSTALL CLOUDFLARE TUNNEL IF REQUIRED
+# ============================================================
 
-    url = (
+if not CLOUDFLARED.exists():
+    print("\nDownloading Cloudflare Tunnel...")
+
+    download_url = (
         "https://github.com/cloudflare/cloudflared/"
         "releases/latest/download/cloudflared-linux-amd64"
     )
 
-    urllib.request.urlretrieve(url, cloudflared)
-    cloudflared.chmod(0o755)
+    CLOUDFLARED.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    urllib.request.urlretrieve(
+        download_url,
+        CLOUDFLARED,
+    )
+
+    CLOUDFLARED.chmod(0o755)
+
+if not os.access(CLOUDFLARED, os.X_OK):
+    raise RuntimeError(
+        "Cloudflare Tunnel is not executable."
+    )
 
 print("Cloudflare Tunnel is available.")
 
-# 3. Start FastAPI in this process
+
+# ============================================================
+# 4. START FASTAPI
+# ============================================================
+
 print("\nStarting AI Development Engine...")
-print("Qwen will load automatically onto both GPUs.")
+print("Loading Qwen onto available GPUs...")
 
 config = uvicorn.Config(
     "app.main:app",
     host="0.0.0.0",
     port=PORT,
     log_level="info",
+    app_dir=str(PROJECT_DIR),
 )
 
 server = uvicorn.Server(config)
 
 server_thread = threading.Thread(
     target=server.run,
+    name="fastapi-server",
     daemon=True,
 )
 
 server_thread.start()
 
-# 4. Wait for model loading and API startup
+
+# ============================================================
+# 5. WAIT FOR MODEL AND API
+# ============================================================
+
 print("\nWaiting for model and API...")
 
 ready = False
-deadline = time.time() + 2700
+deadline = time.time() + STARTUP_TIMEOUT
 
 while time.time() < deadline:
+
     if not server_thread.is_alive():
-        raise RuntimeError("FastAPI server stopped unexpectedly.")
+        raise RuntimeError(
+            "FastAPI server stopped unexpectedly. "
+            "Check the Uvicorn traceback above."
+        )
 
     try:
         with urllib.request.urlopen(
             f"http://127.0.0.1:{PORT}/health",
             timeout=5,
         ) as response:
+
             if response.status == 200:
                 ready = True
                 break
-    except Exception:
+
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        ConnectionError,
+    ):
         pass
 
     time.sleep(5)
 
 if not ready:
-    raise TimeoutError("Model/API startup timed out.")
+    raise TimeoutError(
+        "Model/API startup timed out after "
+        f"{STARTUP_TIMEOUT} seconds."
+    )
 
 print("\nAI Development Engine is ready!")
 
-# 5. Start Cloudflare Quick Tunnel
+
+# ============================================================
+# 6. START CLOUDFLARE QUICK TUNNEL
+# ============================================================
+
 print("\nStarting Cloudflare HTTPS tunnel...")
 
 tunnel = subprocess.Popen(
     [
-        str(cloudflared),
+        str(CLOUDFLARED),
         "tunnel",
         "--no-autoupdate",
         "--url",
@@ -111,12 +216,19 @@ tunnel = subprocess.Popen(
     bufsize=1,
 )
 
+
 tunnel_url = None
+tunnel_lock = threading.Lock()
+
 
 def read_tunnel_output():
     global tunnel_url
 
+    if tunnel.stdout is None:
+        return
+
     for line in tunnel.stdout:
+
         print("[Cloudflare]", line.rstrip())
 
         match = re.search(
@@ -125,45 +237,115 @@ def read_tunnel_output():
         )
 
         if match:
-            tunnel_url = match.group(0)
+            with tunnel_lock:
+                tunnel_url = match.group(0)
+
 
 reader = threading.Thread(
     target=read_tunnel_output,
+    name="cloudflare-output",
     daemon=True,
 )
 
 reader.start()
 
-# 6. Display connection details
-deadline = time.time() + 120
 
-while time.time() < deadline and tunnel_url is None:
+# ============================================================
+# 7. WAIT FOR TUNNEL URL
+# ============================================================
+
+print("\nWaiting for Cloudflare HTTPS URL...")
+
+deadline = time.time() + TUNNEL_TIMEOUT
+
+while time.time() < deadline:
+
     if tunnel.poll() is not None:
-        raise RuntimeError("Cloudflare Tunnel exited unexpectedly.")
+        raise RuntimeError(
+            "Cloudflare Tunnel exited unexpectedly."
+        )
+
+    with tunnel_lock:
+        if tunnel_url:
+            break
+
     time.sleep(1)
 
-if not tunnel_url:
-    raise TimeoutError("Could not obtain Cloudflare HTTPS URL.")
+with tunnel_lock:
+    final_tunnel_url = tunnel_url
 
-print("\n" + "=" * 55)
+if not final_tunnel_url:
+    raise TimeoutError(
+        "Could not obtain Cloudflare HTTPS URL."
+    )
+
+
+# ============================================================
+# 8. DISPLAY CONNECTION DETAILS
+# ============================================================
+
+print("\n" + "=" * 60)
 print("AI DEVELOPMENT ENGINE IS ONLINE")
-print("=" * 55)
-print("API Base URL:", tunnel_url + "/v1")
-print("Health URL:", tunnel_url + "/health")
-print("Model:", "qwen-coder")
-print("API key: Use the value stored in Kaggle Secrets.")
-print("=" * 55)
-print("\nKeep this Kaggle session running while using Cursor.")
+print("=" * 60)
 
-# 7. Keep server and tunnel alive
+print("API Base URL:", final_tunnel_url + "/v1")
+print("Health URL:", final_tunnel_url + "/health")
+print("Models URL:", final_tunnel_url + "/v1/models")
+print("Model:", "qwen-coder")
+print("API key: Stored securely in Kaggle Secrets.")
+
+print("=" * 60)
+
+print(
+    "\nConfigure Continue using the API Base URL above."
+)
+
+print(
+    "Keep this Kaggle session running while using Continue."
+)
+
+
+# ============================================================
+# 9. KEEP SERVER AND TUNNEL ALIVE
+# ============================================================
+
 try:
-    while server_thread.is_alive() and tunnel.poll() is None:
+
+    while (
+        server_thread.is_alive()
+        and tunnel.poll() is None
+    ):
         time.sleep(2)
+
+    if not server_thread.is_alive():
+        raise RuntimeError(
+            "FastAPI server stopped unexpectedly."
+        )
+
+    if tunnel.poll() is not None:
+        raise RuntimeError(
+            "Cloudflare Tunnel stopped unexpectedly."
+        )
+
 except KeyboardInterrupt:
+
     print("\nStopping AI Development Engine...")
+
 finally:
+
+    print("\nShutting down services...")
+
     server.should_exit = True
-    tunnel.terminate()
-    tunnel.wait(timeout=15)
-    server_thread.join(timeout=15)
+
+    if tunnel.poll() is None:
+        tunnel.terminate()
+
+        try:
+            tunnel.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            tunnel.kill()
+            tunnel.wait()
+
+    server_thread.join(timeout=30)
+
     print("AI Development Engine stopped.")
