@@ -133,13 +133,11 @@ print("\nStarting AI Development Engine...")
 print("Loading Qwen onto available GPUs...")
 
 config = uvicorn.Config(
-    "app.main:app",
+    app.main.app,
     host="0.0.0.0",
     port=PORT,
     log_level="info",
-    app_dir=str(PROJECT_DIR),
 )
-
 server = uvicorn.Server(config)
 
 server_thread = threading.Thread(
