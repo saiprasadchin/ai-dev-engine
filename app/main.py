@@ -1,25 +1,17 @@
-
+import json
 import logging
+import secrets
 import time
 import uuid
-import secrets
-import json
 
-from fastapi import FastAPI, HTTPException, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.inference import (
-    generate_response,
-    generate_response_stream,
-)
-from app.model_loader import load_model, get_model
+from app.inference import generate_completion
+from app.model_loader import get_model, load_model
 from app.schemas import ChatRequest
-from config.settings import (
-    API_KEY,
-    MODEL_NAME,
-    MODEL_ID,
-)
+from config.settings import API_KEY, MODEL_NAME
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -27,7 +19,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="AI Development Engine",
     description="OpenAI-compatible coding model API",
-    version="1.1.0",
+    version="1.2.0",
 )
 
 security = HTTPBearer(auto_error=False)
@@ -114,38 +106,53 @@ def chat_completions(
     created = int(time.time())
 
     messages = [
-        message.model_dump()
+        message.model_dump(exclude_none=True)
         for message in request.messages
     ]
+
+    tools = None
+
+    if request.tools and request.tool_choice != "none":
+        tools = [
+            tool.model_dump(exclude_none=True)
+            for tool in request.tools
+        ]
+
+    def run_generation():
+        return generate_completion(
+            messages=messages,
+            tools=tools,
+            max_tokens=request.max_tokens,
+            temperature=request.temperature,
+        )
 
     if request.stream:
 
         def stream_chunks():
             try:
-                for text_chunk in generate_response_stream(
-                    messages=messages,
-                    max_tokens=request.max_tokens,
-                    temperature=request.temperature,
-                ):
-                    chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": MODEL_NAME,
-                        "choices": [
+                # Generation is buffered so that tool calls can be parsed
+                # before sending the OpenAI-compatible SSE response.
+                result = run_generation()
+
+                if result["tool_calls"]:
+                    delta = {
+                        "tool_calls": [
                             {
-                                "index": 0,
-                                "delta": {
-                                    "content": text_chunk,
-                                },
-                                "finish_reason": None,
+                                "index": index,
+                                **tool_call,
                             }
-                        ],
+                            for index, tool_call
+                            in enumerate(result["tool_calls"])
+                        ]
                     }
+                    finish_reason = "tool_calls"
+                else:
+                    delta = {
+                        "content": result["content"] or ""
+                    }
+                    finish_reason = "stop"
 
-                    yield f"data: {json.dumps(chunk)}\n\n"
-
-                final_chunk = {
+                chunk = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
@@ -153,24 +160,27 @@ def chat_completions(
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {},
-                            "finish_reason": "stop",
+                            "delta": delta,
+                            "finish_reason": finish_reason,
                         }
                     ],
                 }
 
-                yield f"data: {json.dumps(final_chunk)}\n\n"
+                yield f"data: {json.dumps(chunk)}\n\n"
                 yield "data: [DONE]\n\n"
 
             except Exception:
-                logger.exception("Streaming response failed")
+                logger.exception("Streaming generation failed")
+
                 error = {
                     "error": {
                         "message": "Streaming generation failed.",
                         "type": "server_error",
                     }
                 }
+
                 yield f"data: {json.dumps(error)}\n\n"
+                yield "data: [DONE]\n\n"
 
         return StreamingResponse(
             stream_chunks(),
@@ -184,14 +194,22 @@ def chat_completions(
 
     try:
         start_time = time.time()
-
-        answer = generate_response(
-            messages=messages,
-            max_tokens=request.max_tokens,
-            temperature=request.temperature,
-        )
-
+        result = run_generation()
         elapsed = time.time() - start_time
+
+        if result["tool_calls"]:
+            assistant_message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": result["tool_calls"],
+            }
+            finish_reason = "tool_calls"
+        else:
+            assistant_message = {
+                "role": "assistant",
+                "content": result["content"] or "",
+            }
+            finish_reason = "stop"
 
         return {
             "id": completion_id,
@@ -201,23 +219,24 @@ def chat_completions(
             "choices": [
                 {
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": answer,
-                    },
-                    "finish_reason": "stop",
+                    "message": assistant_message,
+                    "finish_reason": finish_reason,
                 }
             ],
             "usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
+                "prompt_tokens": result["prompt_tokens"],
+                "completion_tokens": result["completion_tokens"],
+                "total_tokens": (
+                    result["prompt_tokens"]
+                    + result["completion_tokens"]
+                ),
             },
             "processing_time_seconds": round(elapsed, 2),
         }
 
     except Exception as exc:
         logger.exception("Generation failed")
+
         raise HTTPException(
             status_code=500,
             detail=f"Generation failed: {str(exc)}",
