@@ -3,11 +3,16 @@ import logging
 import time
 import uuid
 import secrets
+import json
 
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.responses import StreamingResponse
 
-from app.inference import generate_response
+from app.inference import (
+    generate_response,
+    generate_response_stream,
+)
 from app.model_loader import load_model, get_model
 from app.schemas import ChatRequest
 from config.settings import (
@@ -22,7 +27,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="AI Development Engine",
     description="OpenAI-compatible coding model API",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 security = HTTPBearer(auto_error=False)
@@ -93,10 +98,10 @@ def chat_completions(
     request: ChatRequest,
     _: bool = Depends(verify_api_key),
 ):
-    if request.stream:
+    if not request.messages:
         raise HTTPException(
             status_code=400,
-            detail="Streaming is not supported yet.",
+            detail="Messages cannot be empty.",
         )
 
     if request.model and request.model != MODEL_NAME:
@@ -105,19 +110,80 @@ def chat_completions(
             detail=f"Model '{request.model}' not found.",
         )
 
-    if not request.messages:
-        raise HTTPException(
-            status_code=400,
-            detail="Messages cannot be empty.",
+    completion_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+
+    messages = [
+        message.model_dump()
+        for message in request.messages
+    ]
+
+    if request.stream:
+
+        def stream_chunks():
+            try:
+                for text_chunk in generate_response_stream(
+                    messages=messages,
+                    max_tokens=request.max_tokens,
+                    temperature=request.temperature,
+                ):
+                    chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": MODEL_NAME,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "content": text_chunk,
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+
+                    yield f"data: {json.dumps(chunk)}\n\n"
+
+                final_chunk = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": MODEL_NAME,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+
+                yield f"data: {json.dumps(final_chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            except Exception:
+                logger.exception("Streaming response failed")
+                error = {
+                    "error": {
+                        "message": "Streaming generation failed.",
+                        "type": "server_error",
+                    }
+                }
+                yield f"data: {json.dumps(error)}\n\n"
+
+        return StreamingResponse(
+            stream_chunks(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
-    start_time = time.time()
-
     try:
-        messages = [
-            message.model_dump()
-            for message in request.messages
-        ]
+        start_time = time.time()
 
         answer = generate_response(
             messages=messages,
@@ -128,9 +194,9 @@ def chat_completions(
         elapsed = time.time() - start_time
 
         return {
-            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "id": completion_id,
             "object": "chat.completion",
-            "created": int(time.time()),
+            "created": created,
             "model": MODEL_NAME,
             "choices": [
                 {
